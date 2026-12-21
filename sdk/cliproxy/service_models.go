@@ -148,13 +148,20 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 	case "claude":
 		models = registry.GetClaudeModels()
+		configuredModels := false
 		if entry := resolveConfigClaudeKeyForConfig(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
 				models = buildClaudeConfigModels(entry)
+				configuredModels = true
 			}
 			if authKind == "apikey" {
 				excluded = entry.ExcludedModels
 			}
+		}
+		if claudeLiveModelsEligible(a, configuredModels) {
+			// Catalog entries win; discovery adds models the catalog lacks.
+			models = appendDistinctModels(models, s.claudeLiveModelsFor(a.ID))
+			defer s.scheduleClaudeLiveModels(a)
 		}
 	case "codex":
 		if authKind == "apikey" {

@@ -181,6 +181,8 @@ type Service struct {
 	antigravityRemovedEpochs      map[string]antigravityRemovedEpochEntry
 	antigravitySnapshotsClosed    bool
 	antigravitySuppressionOwner   atomic.Uint64
+	// claudeLive holds models Anthropic lists for each Claude OAuth auth.
+	claudeLive claudeLiveModelsState
 }
 
 // SetResultPolicy sets an execution result policy on the underlying core auth manager.
