@@ -16,6 +16,9 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+// claudeCodeModels lists the models Claude Code's public catalog offers.
+var claudeCodeModels = registry.GetClaudeCodeModels
+
 // registerModelsForAuth (re)binds provider models in the global registry using the core auth ID as client identifier.
 func (s *Service) registerModelsForAuth(ctx context.Context, a *coreauth.Auth) bool {
 	return s.registerModelsForAuthWithCache(ctx, a, nil)
@@ -158,10 +161,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				excluded = entry.ExcludedModels
 			}
 		}
-		if claudeLiveModelsEligible(a, configuredModels) {
-			// Catalog entries win; discovery adds models the catalog lacks.
-			models = appendDistinctModels(models, s.claudeLiveModelsFor(a.ID))
-			defer s.scheduleClaudeLiveModels(a)
+		if !configuredModels && !a.Disabled && authKind == coreauth.AuthKindOAuth {
+			// Static catalog entries win; Claude Code's catalog adds new models.
+			models = appendDistinctModels(models, claudeCodeModels())
 		}
 	case "codex":
 		if authKind == "apikey" {
