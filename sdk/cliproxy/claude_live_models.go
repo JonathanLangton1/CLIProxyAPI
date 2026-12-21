@@ -21,7 +21,7 @@ import (
 // so a model Anthropic releases routes before the shared catalog lists it.
 // Catalog entries keep winning for models both sources know.
 const (
-	claudeLiveModelsInterval     = registry.ModelsRefreshInterval
+	claudeLiveModelsInterval     = 15 * time.Minute
 	claudeLiveModelsRetry        = 15 * time.Minute
 	claudeLiveModelsScanInterval = 15 * time.Minute
 	claudeLiveModelsMaxBytes     = 4 << 20
