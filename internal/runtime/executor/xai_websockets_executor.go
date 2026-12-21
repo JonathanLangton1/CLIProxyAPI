@@ -889,9 +889,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				}
 			} else {
 				logXAIWebsocketDisconnected(executionSessionID, authID, wsURL, "send_error", errSend)
-				if errClose := closer.Close(); errClose != nil {
-					log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-				}
+				logWebsocketCloseError("xai websockets executor: close websocket error", closer.Close())
 			}
 			return nil, errSend
 		}
@@ -915,9 +913,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				return
 			}
 			logXAIWebsocketDisconnected(executionSessionID, authID, wsURL, terminateReason, terminateErr)
-			if errClose := closer.Close(); errClose != nil {
-				log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-			}
+			logWebsocketCloseError("xai websockets executor: close websocket error", closer.Close())
 		}()
 
 		send := func(chunk cliproxyexecutor.StreamChunk) bool {
@@ -1519,9 +1515,7 @@ func (e *XAIWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cl
 		previous := sess.conn
 		previousCloser := sess.connCloser
 		sess.connMu.Unlock()
-		if errClose := closer.Close(); errClose != nil {
-			log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-		}
+		logWebsocketCloseError("xai websockets executor: close websocket error", closer.Close())
 		logXAIWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, true)
 		return previous, previousCloser, nil, nil
 	}
@@ -1729,9 +1723,7 @@ func (e *XAIWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWebs
 		sess.notifyUpstreamDisconnect(err)
 	}
 	if closer != nil {
-		if errClose := closer.Close(); errClose != nil {
-			log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-		}
+		logWebsocketCloseError("xai websockets executor: close websocket error", closer.Close())
 	}
 	if lifecycle != nil {
 		lifecycle.End(reason)
@@ -1861,9 +1853,7 @@ func closeXAIWebsocketSession(sess *codexWebsocketSession, reason string) {
 	if conn != nil {
 		logXAIWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, nil)
 		if closer != nil {
-			if errClose := closer.Close(); errClose != nil {
-				log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-			}
+			logWebsocketCloseError("xai websockets executor: close websocket error", closer.Close())
 		}
 	}
 	if lifecycle != nil {
@@ -1994,11 +1984,12 @@ func logXAIWebsocketDisconnectedWithLastEvent(sess *codexWebsocketSession, sessi
 	sessionKind := sessionObjectKind(sess)
 	terminalStatus := isTerminalEvent(lastEvent)
 	if err != nil {
+		errText := formatUpstreamWebsocketDisconnectError(err)
 		if lastEvent != "" {
-			log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, err)
+			log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%s", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, errText)
 			return
 		}
-		log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), err)
+		log.Infof("xai websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%s", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), errText)
 		return
 	}
 	if lastEvent != "" {
