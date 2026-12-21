@@ -4,17 +4,21 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -128,5 +132,43 @@ func TestWebsocketCompressionRoundTrip(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFormatUpstreamWebsocketDisconnectErrorIncludesCause(t *testing.T) {
+	cause := &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"}
+	turnErr := &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: cause}
+	got := formatUpstreamWebsocketDisconnectError(turnErr)
+	if !strings.Contains(got, "upstream_websocket_lost") {
+		t.Fatalf("formatted disconnect error missing error code: %q", got)
+	}
+	if !strings.Contains(got, "cause=websocket: close 1006 (abnormal closure): unexpected EOF") {
+		t.Fatalf("formatted disconnect error missing cause: %q", got)
+	}
+
+	plain := &websocket.CloseError{Code: websocket.CloseServiceRestart}
+	if gotPlain := formatUpstreamWebsocketDisconnectError(plain); gotPlain != plain.Error() {
+		t.Fatalf("formatUpstreamWebsocketDisconnectError(plain) = %q, want %q", gotPlain, plain.Error())
+	}
+}
+
+func TestIsBenignWebsocketCloseError(t *testing.T) {
+	benign := []error{
+		net.ErrClosed,
+		fmt.Errorf("tls close: %w", syscall.EPIPE),
+		fmt.Errorf("tls close: %w", syscall.ECONNRESET),
+		errors.New("tls: failed to send closeNotify alert (but connection was closed anyway): write tcp [::1]:1->[::1]:2: write: broken pipe"),
+		errors.New("close tcp: use of closed network connection"),
+	}
+	for _, err := range benign {
+		if !isBenignWebsocketCloseError(err) {
+			t.Fatalf("isBenignWebsocketCloseError(%v) = false, want true", err)
+		}
+	}
+	if isBenignWebsocketCloseError(nil) {
+		t.Fatal("isBenignWebsocketCloseError(nil) = true, want false")
+	}
+	if isBenignWebsocketCloseError(errors.New("unexpected io error")) {
+		t.Fatal("isBenignWebsocketCloseError(unexpected) = true, want false")
 	}
 }

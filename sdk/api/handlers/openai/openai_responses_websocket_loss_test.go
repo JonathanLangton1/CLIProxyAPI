@@ -1923,3 +1923,125 @@ func TestResponsesWebsocketSameSessionLaterCreate429DoesNotReplayAfterDownstream
 		t.Fatalf("authBCreates = %d, want 0 (must not silently replay after downstream commit)", authBCreates.Load())
 	}
 }
+
+func TestResponsesWebsocketUpstreamClose1012DoesNotCooldownSoleCredential(t *testing.T) {
+	var upstreamConns atomic.Int32
+	downstreamGotCreated := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connIdx := upstreamConns.Add(1)
+		c, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			t.Errorf("upgrade upstream websocket: %v", errUpgrade)
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, _, errRead := c.ReadMessage(); errRead != nil {
+			t.Errorf("read upstream request %d: %v", connIdx, errRead)
+			return
+		}
+		respID := fmt.Sprintf("resp_1012_%d", connIdx)
+		if errWrite := c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":%q}}`, respID))); errWrite != nil {
+			t.Errorf("write response.created %d: %v", connIdx, errWrite)
+			return
+		}
+		if connIdx == 1 {
+			<-downstreamGotCreated
+			_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseServiceRestart, ""), time.Now().Add(time.Second))
+			return
+		}
+		if errWrite := c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","output":[]}}`, respID))); errWrite != nil {
+			t.Errorf("write response.completed %d: %v", connIdx, errWrite)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := &config.Config{}
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+
+	const modelName = "codex-close-1012-sole-auth"
+	const authID = "sole-auth-close-1012"
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       authID,
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":    "key-sole",
+			"base_url":   upstream.URL,
+			"websockets": "true",
+		},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelName}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	h := NewOpenAIResponsesAPIHandler(base)
+	router := gin.New()
+	router.GET("/v1/responses", h.ResponsesWebsocket)
+	downstream := httptest.NewServer(router)
+	t.Cleanup(downstream.Close)
+	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
+
+	conn1, resp1, errDial1 := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp1 != nil && resp1.Body != nil {
+		defer func() { _ = resp1.Body.Close() }()
+	}
+	if errDial1 != nil {
+		t.Fatalf("dial downstream websocket 1: %v", errDial1)
+	}
+	defer func() { _ = conn1.Close() }()
+
+	reqPayload := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","id":"msg-1","role":"user","content":"hello"}]}`, modelName)
+	if errWrite := conn1.WriteMessage(websocket.TextMessage, []byte(reqPayload)); errWrite != nil {
+		t.Fatalf("write turn 1: %v", errWrite)
+	}
+	_ = conn1.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame1, errRead1 := conn1.ReadMessage()
+	if errRead1 != nil || ojson.GetBytesNoCopy(frame1, "type").String() != "response.created" {
+		t.Fatalf("turn 1 first frame = %s, err=%v; want response.created", frame1, errRead1)
+	}
+	close(downstreamGotCreated)
+	if _, frameAfter, errClose1 := conn1.ReadMessage(); errClose1 == nil {
+		t.Fatalf("expected downstream websocket 1 to close after upstream 1012, got frame: %s", frameAfter)
+	}
+
+	// Reconnect immediately on the sole credential: it must not have been cooled down.
+	conn2, resp2, errDial2 := websocket.DefaultDialer.Dial(wsURL, nil)
+	if resp2 != nil && resp2.Body != nil {
+		defer func() { _ = resp2.Body.Close() }()
+	}
+	if errDial2 != nil {
+		t.Fatalf("dial downstream websocket 2: %v", errDial2)
+	}
+	defer func() { _ = conn2.Close() }()
+
+	if errWrite := conn2.WriteMessage(websocket.TextMessage, []byte(reqPayload)); errWrite != nil {
+		t.Fatalf("write turn 2: %v", errWrite)
+	}
+	completed := false
+	for !completed {
+		_ = conn2.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, frame, errRead := conn2.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("turn 2 failed after upstream 1012: %v", errRead)
+		}
+		if ojson.GetBytesNoCopy(frame, "type").String() == "response.completed" {
+			completed = true
+		}
+	}
+
+	updated, ok := manager.GetByID(authID)
+	if !ok || updated == nil {
+		t.Fatal("sole credential missing after reconnect")
+	}
+	if updated.Unavailable || !updated.NextRetryAfter.IsZero() {
+		t.Fatalf("sole credential cooled after upstream 1012: unavailable=%v next_retry=%v", updated.Unavailable, updated.NextRetryAfter)
+	}
+	if state := updated.ModelStates[modelName]; state != nil && (state.Unavailable || !state.NextRetryAfter.IsZero()) {
+		t.Fatalf("model state cooled after upstream 1012: %#v", state)
+	}
+}

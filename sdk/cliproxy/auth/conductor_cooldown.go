@@ -4313,6 +4313,10 @@ func shouldSkipCredentialCooldown(err *Error) bool {
 		isUnclassifiedUnauthorizedResultError(err)
 }
 
+// websocketCloseBadGateway is the IANA-registered RFC 6455 close code 1014
+// (Bad Gateway), omitted from gorilla/websocket's Close* constants.
+const websocketCloseBadGateway = 1014
+
 // isConnectionLifecycleError reports transport/session lifecycle failures that must
 // not cool credentials: client cancellation and WebSocket/HTTP/2 close/EOF disconnects.
 func isConnectionLifecycleError(err error) bool {
@@ -4323,7 +4327,13 @@ func isConnectionLifecycleError(err error) bool {
 	var closeErr *websocket.CloseError
 	if errors.As(err, &closeErr) && closeErr != nil {
 		switch closeErr.Code {
-		case websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure:
+		case websocket.CloseNormalClosure,
+			websocket.CloseGoingAway,
+			websocket.CloseNoStatusReceived,
+			websocket.CloseAbnormalClosure,
+			websocket.CloseServiceRestart,
+			websocket.CloseTryAgainLater,
+			websocketCloseBadGateway:
 			return true
 		}
 	}
@@ -4371,7 +4381,11 @@ func isConnectionLifecycleMessage(message string) bool {
 	// gorilla/websocket CloseError.Error() and common wrappers.
 	if strings.Contains(lower, "websocket: close 1000") ||
 		strings.Contains(lower, "websocket: close 1001") ||
-		strings.Contains(lower, "websocket: close 1006") {
+		strings.Contains(lower, "websocket: close 1005") ||
+		strings.Contains(lower, "websocket: close 1006") ||
+		strings.Contains(lower, "websocket: close 1012") ||
+		strings.Contains(lower, "websocket: close 1013") ||
+		strings.Contains(lower, "websocket: close 1014") {
 		return true
 	}
 	// Wrapped transport disconnects (e.g. "read tcp ...: unexpected EOF").

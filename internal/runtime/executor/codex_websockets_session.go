@@ -3,10 +3,13 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -855,9 +858,7 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context
 		staleLastEvent := sess.getLastEventType(staleConn)
 		logCodexWebsocketDisconnectedWithLastEvent(sess, sess.sessionID, staleAuthID, staleWSURL, "target_changed", staleLastEvent, nil)
 		if staleCloser != nil {
-			if errClose := staleCloser.Close(); errClose != nil {
-				log.Errorf("codex websockets executor: close stale websocket error: %v", errClose)
-			}
+			logWebsocketCloseError("codex websockets executor: close stale websocket error", staleCloser.Close())
 		}
 		if staleLifecycle != nil {
 			staleLifecycle.End("target_changed")
@@ -895,9 +896,7 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context
 		previous := sess.conn
 		previousCloser := sess.connCloser
 		sess.connMu.Unlock()
-		if errClose := closer.Close(); errClose != nil {
-			log.Errorf("codex websockets executor: close websocket error: %v", errClose)
-		}
+		logWebsocketCloseError("codex websockets executor: close websocket error", closer.Close())
 		logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, true)
 		return previous, previousCloser, nil, nil
 	}
@@ -1154,9 +1153,7 @@ func (e *CodexWebsocketsExecutor) invalidateUpstreamConnWithNotify(sess *codexWe
 		sess.notifyUpstreamDisconnect(err)
 	}
 	if closer != nil {
-		if errClose := closer.Close(); errClose != nil {
-			log.Errorf("codex websockets executor: close websocket error: %v", errClose)
-		}
+		logWebsocketCloseError("codex websockets executor: close websocket error", closer.Close())
 	}
 	if lifecycle != nil {
 		if owner, ok := lifecycle.(interface{ EndWebsocketTurn(context.Context, string) }); ok && turnContext != nil && err != nil {
@@ -1285,9 +1282,7 @@ func closeCodexWebsocketSession(sess *codexWebsocketSession, reason string) {
 	if conn != nil {
 		logCodexWebsocketDisconnectedWithLastEvent(sess, sessionID, authID, wsURL, reason, lastEvent, nil)
 		if closer != nil {
-			if errClose := closer.Close(); errClose != nil {
-				log.Errorf("codex websockets executor: close websocket error: %v", errClose)
-			}
+			logWebsocketCloseError("codex websockets executor: close websocket error", closer.Close())
 		}
 	}
 	if lifecycle != nil {
@@ -1332,16 +1327,54 @@ func isTerminalEvent(eventType string) bool {
 	}
 }
 
+func isBenignWebsocketCloseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed to send closeNotify alert (but connection was closed anyway)") ||
+		strings.Contains(msg, "use of closed network connection")
+}
+
+func logWebsocketCloseError(prefix string, err error) {
+	if err == nil {
+		return
+	}
+	if isBenignWebsocketCloseError(err) {
+		log.Debugf("%s: %v", prefix, err)
+		return
+	}
+	log.Errorf("%s: %v", prefix, err)
+}
+
+func formatUpstreamWebsocketDisconnectError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+	if errors.As(err, &turnErr) && turnErr != nil && turnErr.Cause != nil {
+		return fmt.Sprintf("%v cause=%v", err, turnErr.Cause)
+	}
+	return err.Error()
+}
+
 func logCodexWebsocketDisconnectedWithLastEvent(sess *codexWebsocketSession, sessionID string, authID string, wsURL string, reason string, lastEvent string, err error) {
 	sessionStr := strings.TrimSpace(sessionID)
 	sessionKind := sessionObjectKind(sess)
 	terminalStatus := isTerminalEvent(lastEvent)
 	if err != nil {
+		errText := formatUpstreamWebsocketDisconnectError(err)
 		if lastEvent != "" {
-			log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, err)
+			log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s last_event=%s is_terminal=%t err=%s", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), lastEvent, terminalStatus, errText)
 			return
 		}
-		log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%v", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), err)
+		log.Infof("codex websockets: upstream disconnected session=%s auth=%s url=%s session_object=%s reason=%s is_terminal=false err=%s", sessionStr, strings.TrimSpace(authID), strings.TrimSpace(wsURL), sessionKind, strings.TrimSpace(reason), errText)
 		return
 	}
 	if lastEvent != "" {

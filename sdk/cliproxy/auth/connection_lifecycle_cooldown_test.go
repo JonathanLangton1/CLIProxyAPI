@@ -28,7 +28,11 @@ func TestManager_MarkResult_ConnectionLifecycleDoesNotCooldown(t *testing.T) {
 	}{
 		{name: "websocket 1000", err: &Error{Message: "websocket: close 1000 (normal)"}},
 		{name: "websocket 1001", err: &Error{Message: "websocket: close 1001 (going away)"}},
+		{name: "websocket 1005", err: &Error{Message: "websocket: close 1005 (no status)"}},
 		{name: "websocket 1006", err: &Error{Message: "websocket: close 1006 (abnormal closure): unexpected EOF"}},
+		{name: "websocket 1012", err: &Error{Message: "websocket: close 1012"}},
+		{name: "websocket 1013", err: &Error{Message: "websocket: close 1013 (try again later)"}},
+		{name: "websocket 1014", err: &Error{Message: "websocket: close 1014"}},
 		{name: "context canceled", err: &Error{Message: "context canceled"}},
 		{name: "context deadline exceeded", err: &Error{Message: "context deadline exceeded"}},
 		{name: "unexpected EOF", err: &Error{Message: "unexpected EOF"}},
@@ -174,6 +178,7 @@ func TestManager_MarkResult_HTTPStatusWithLifecycleTextStillCooldowns(t *testing
 		{name: "429 context canceled", httpStatus: http.StatusTooManyRequests, message: "context canceled", wantAuth: true},
 		{name: "500 unexpected EOF", httpStatus: http.StatusInternalServerError, message: "unexpected EOF"},
 		{name: "500 websocket 1006 text", httpStatus: http.StatusInternalServerError, message: "websocket: close 1006 (abnormal closure): unexpected EOF"},
+		{name: "500 websocket 1012 text", httpStatus: http.StatusInternalServerError, message: "websocket: close 1012"},
 		{name: "401 http2 force closed", httpStatus: http.StatusUnauthorized, message: "http2: client connection force closed via ClientConn.Close", wantAuth: true},
 		{name: "429 http2 conn closed", httpStatus: http.StatusTooManyRequests, message: "http2: client conn is closed", wantAuth: true},
 		{name: "500 http2 force closed", httpStatus: http.StatusInternalServerError, message: "http2: client connection force closed via ClientConn.Close"},
@@ -277,11 +282,19 @@ func TestResultErrorFromError_ConnectionLifecycleDoesNotBecomeRequestScoped(t *t
 		&url.Error{Op: "Post", URL: "https://example.com", Err: context.DeadlineExceeded},
 		&websocket.CloseError{Code: websocket.CloseNormalClosure, Text: "normal"},
 		&websocket.CloseError{Code: websocket.CloseGoingAway, Text: "bye"},
+		&websocket.CloseError{Code: websocket.CloseNoStatusReceived},
 		&websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"},
+		&websocket.CloseError{Code: websocket.CloseServiceRestart},
+		&websocket.CloseError{Code: websocket.CloseTryAgainLater, Text: "try again"},
+		&websocket.CloseError{Code: websocketCloseBadGateway},
 		fmt.Errorf("upstream read: %w", &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"}),
+		fmt.Errorf("upstream read: %w", &websocket.CloseError{Code: websocket.CloseServiceRestart}),
 		fmt.Errorf("wrap: %w", io.ErrUnexpectedEOF),
 		errors.New("websocket: close 1000 (normal)"),
 		errors.New("websocket: close 1006 (abnormal closure): unexpected EOF"),
+		errors.New("websocket: close 1012"),
+		errors.New("websocket: close 1013 (try again later)"),
+		errors.New("websocket: close 1014"),
 		errors.New("context deadline exceeded"),
 		errors.New("unexpected EOF"),
 		errors.New("http2: client connection force closed via ClientConn.Close"),
@@ -317,6 +330,7 @@ func TestIsConnectionLifecycleError_StatusBearingErrorsStayCoolable(t *testing.T
 		&statusBearingError{status: http.StatusTooManyRequests, msg: "context canceled"},
 		&statusBearingError{status: http.StatusInternalServerError, msg: "unexpected EOF"},
 		&statusBearingError{status: http.StatusBadGateway, msg: "websocket: close 1006 (abnormal closure): unexpected EOF"},
+		&statusBearingError{status: http.StatusBadGateway, msg: "websocket: close 1012"},
 		&statusBearingError{status: http.StatusUnauthorized, msg: "http2: client connection force closed via ClientConn.Close"},
 		&statusBearingError{status: http.StatusTooManyRequests, msg: "http2: client conn is closed"},
 		&statusBearingError{status: http.StatusInternalServerError, msg: "http2: client connection force closed via ClientConn.Close"},
@@ -364,6 +378,38 @@ func TestIsConnectionLifecycleError_TypedCloseWins(t *testing.T) {
 		Error:    got,
 	})
 	assertNoCooldown(t, m, auth.ID, model)
+}
+
+func TestManager_MarkResult_WebsocketClose1012KeepsSingleCredentialAvailable(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	prevTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(0) // default 60s transient cooldown
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
+
+	m := NewManager(nil, nil, nil)
+	const provider = "codex"
+	const model = "gpt-6.3-astra"
+	auth := &Auth{ID: "sole-codex-auth", Provider: provider}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: provider,
+		Model:    model,
+		Success:  false,
+		Error:    resultErrorFromError(&websocket.CloseError{Code: websocket.CloseServiceRestart}),
+	})
+
+	assertNoCooldown(t, m, auth.ID, model)
+	available, errSelection := m.availableAuthsForRouteModel(m.List(), provider, model, time.Now())
+	if errSelection != nil || len(available) != 1 || available[0].ID != auth.ID {
+		t.Fatalf("availableAuthsForRouteModel() = (%d auths, %v), want sole auth %q available immediately", len(available), errSelection, auth.ID)
+	}
 }
 
 type statusBearingError struct {
