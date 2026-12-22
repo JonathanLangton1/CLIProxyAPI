@@ -86,7 +86,7 @@ elif ! MISSING=$(git cherry -v HEAD "${LIVE_COMMIT:-unknown}"); then
 	exit 1
 elif MISSING=$(grep '^+' <<<"$MISSING"); then
 	printf 'Live now but missing from this build:\n%s\n' "$MISSING"
-	echo "Bring these commits in, or set ALLOW_DROP=1 to drop them. The live service was not touched."
+	echo "Bring these commits in. One already carried over but altered by the rebase is listed too: compare it with its new version, and set ALLOW_DROP=1 only if nothing is lost. The live service was not touched."
 	exit 1
 fi
 
