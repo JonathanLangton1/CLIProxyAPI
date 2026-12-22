@@ -5,6 +5,8 @@
 #   hub/deploy.sh            build, smoke test, deploy
 #   hub/deploy.sh --build    build and smoke test only
 #
+# It stops if this build lacks a change that is live now. ALLOW_DROP=1 deploys anyway.
+#
 # The guard runs as its own systemd user unit, so a broken proxy cannot strand the deploy
 # even when the shell that started it talks to the model through this same proxy.
 set -euo pipefail
@@ -72,6 +74,20 @@ echo "Smoke test passed."
 if [ "${1:-}" = "--build" ]; then
 	echo "Built $BINARY"
 	exit 0
+fi
+
+# Compared by patch, so a change carried over by a rebase or cherry-pick counts as kept.
+say "Checking this build keeps every live change"
+LIVE_COMMIT=$("$INSTALL_DIR/cli-proxy-api" -h 2>&1 | sed -n 's/.*Commit: \([0-9a-f]*\).*/\1/p' | head -1 || true)
+if [ "${ALLOW_DROP:-}" = 1 ]; then
+	echo "Skipped: ALLOW_DROP=1."
+elif ! MISSING=$(git cherry -v HEAD "${LIVE_COMMIT:-unknown}"); then
+	echo "Can't compare with the live build (commit ${LIVE_COMMIT:-unknown}). Fetch its branch, or set ALLOW_DROP=1. The live service was not touched."
+	exit 1
+elif MISSING=$(grep '^+' <<<"$MISSING"); then
+	printf 'Live now but missing from this build:\n%s\n' "$MISSING"
+	echo "Bring these commits in, or set ALLOW_DROP=1 to drop them. The live service was not touched."
+	exit 1
 fi
 
 say "Deploying under a detached guard"
