@@ -233,6 +233,13 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 
+	if resp.StatusCode == http.StatusForbidden {
+		if fallback, ok := h.synthesizeClaudeUsageFallback(method, parsedURL, authIndex, respBody); ok {
+			c.JSON(http.StatusOK, fallback)
+			return
+		}
+	}
+
 	c.JSON(http.StatusOK, apiCallResponse{
 		StatusCode: resp.StatusCode,
 		Header:     resp.Header,
